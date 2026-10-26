@@ -1,0 +1,387 @@
+"""
+main.py — Telegram Analytics Bot
+
+Listens for new/edited channel posts, persists view & reaction counts,
+and serves a rich HTML report via the /report command (or inline button)
+in the admin group.
+"""
+
+from __future__ import annotations
+
+import html
+import logging
+import os
+import traceback
+from datetime import datetime
+
+from dotenv import load_dotenv
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    Update,
+)
+from telegram.constants import ParseMode
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+import database as db
+
+# ── Logging ──────────────────────────────────────────────────────────────────
+
+logging.basicConfig(
+    format="%(asctime)s | %(levelname)-8s | %(name)s — %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
+
+# ── Configuration ────────────────────────────────────────────────────────────
+
+load_dotenv()
+
+BOT_TOKEN: str = os.environ["BOT_TOKEN"]
+CHANNEL_ID: int = int(os.environ["CHANNEL_ID"])
+CHANNEL_USERNAME: str = os.environ["CHANNEL_USERNAME"]
+ADMIN_GROUP_ID: int = int(os.environ["ADMIN_GROUP_ID"])
+
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+
+# Emoji map for the type-breakdown section of the report.
+_TYPE_EMOJI: dict[str, str] = {
+    "text":       "📝",
+    "photo":      "🖼",
+    "video":      "🎬",
+    "animation":  "🎞",
+    "voice":      "🎤",
+    "audio":      "🎵",
+    "document":   "📎",
+    "sticker":    "🩷",
+    "video_note": "⏺",
+    "poll":       "📊",
+    "location":   "📍",
+    "contact":    "👤",
+    "other":      "❓",
+}
+
+
+def _detect_post_type(message: Message) -> str:
+    """Return a human-readable post type string from a Telegram Message."""
+    if message.photo:
+        return "photo"
+    if message.video:
+        return "video"
+    if message.animation:
+        return "animation"
+    if message.voice:
+        return "voice"
+    if message.audio:
+        return "audio"
+    if message.document:
+        return "document"
+    if message.sticker:
+        return "sticker"
+    if message.video_note:
+        return "video_note"
+    if message.poll:
+        return "poll"
+    if message.location:
+        return "location"
+    if message.contact:
+        return "contact"
+    if message.text:
+        return "text"
+    return "other"
+
+
+def _sum_reactions(message: Message) -> int:
+    """Return the total reaction count across all emoji types on a message."""
+    if not message.reactions:
+        return 0
+    # message.reactions is a MessageReactions object; each entry in .reactions
+    # has a .total_count attribute.
+    return sum(r.total_count for r in message.reactions.reactions)
+
+
+def _post_link(message_id: int) -> str:
+    """Build a t.me hyperlink for a channel post."""
+    return f"https://t.me/{CHANNEL_USERNAME}/{message_id}"
+
+
+def _format_number(n: int) -> str:
+    """Pretty-print a number with thousands separators."""
+    return f"{n:,}"
+
+
+# ── Report builder (shared by /report command and inline button) ─────────
+
+def _build_report_html() -> str:
+    """Query the database and return the formatted HTML report string."""
+    total = db.total_posts()
+    views, reactions = db.total_views_reactions()
+    top = db.top_posts(3)
+    breakdown = db.post_type_breakdown()
+
+    lines: list[str] = []
+
+    # Header
+    lines.append("📊 <b>Channel Analytics Report</b>")
+    lines.append("━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+    lines.append("")
+
+    # Overview
+    lines.append("📋 <b>Overview</b>")
+    lines.append(f"  ◾ Total posts tracked: <b>{_format_number(total)}</b>")
+    lines.append(f"  ◾ Total views: <b>{_format_number(views)}</b>")
+    lines.append(f"  ◾ Total reactions: <b>{_format_number(reactions)}</b>")
+    lines.append("")
+
+    # Top 3 Posts
+    lines.append("🏆 <b>Top 3 Most Popular Posts</b>")
+    if top:
+        medals = ["🥇", "🥈", "🥉"]
+        for i, post in enumerate(top):
+            medal = medals[i] if i < len(medals) else "▪️"
+            link = _post_link(post["message_id"])
+            score = post["views"] + post["reactions"]
+            lines.append(
+                f'  {medal} <a href="{link}">Post #{post["message_id"]}</a> '
+                f'— <b>{_format_number(score)}</b> '
+                f'<i>({_format_number(post["views"])} views · '
+                f'{_format_number(post["reactions"])} reactions)</i>'
+            )
+    else:
+        lines.append("  <i>No posts recorded yet.</i>")
+    lines.append("")
+
+    # Type Breakdown
+    lines.append("📂 <b>Post Type Breakdown</b>")
+    if breakdown:
+        for ptype, count in sorted(breakdown.items(), key=lambda x: -x[1]):
+            emoji = _TYPE_EMOJI.get(ptype, "❓")
+            label = ptype.replace("_", " ").title()
+            lines.append(f"  {emoji} {label}: <b>{count}</b>")
+    else:
+        lines.append("  <i>No data yet.</i>")
+    lines.append("")
+
+    # Footer
+    lines.append("<i>Generated by Think-Code Analytics Bot</i>")
+
+    return "\n".join(lines)
+
+
+def _report_keyboard() -> InlineKeyboardMarkup:
+    """Return the inline keyboard with a refresh-report button."""
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🔄 Refresh Report", callback_data="report")]]
+    )
+
+
+# ── Event Handlers ───────────────────────────────────────────────────────────
+
+async def _on_channel_post(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle a brand-new post in the monitored channel."""
+    msg = update.channel_post
+    if msg is None:
+        return
+
+    post_type = _detect_post_type(msg)
+    views = msg.views or 0
+    reactions = _sum_reactions(msg)
+    date = msg.date or datetime.utcnow()
+
+    db.upsert_post(
+        message_id=msg.message_id,
+        date=date,
+        post_type=post_type,
+        views=views,
+        reactions=reactions,
+    )
+    logger.info(
+        "NEW  post #%s  type=%s  views=%s  reactions=%s",
+        msg.message_id, post_type, views, reactions,
+    )
+
+
+async def _on_edited_channel_post(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle an edit / stat refresh on an existing channel post."""
+    msg = update.edited_channel_post
+    if msg is None:
+        return
+
+    post_type = _detect_post_type(msg)
+    views = msg.views or 0
+    reactions = _sum_reactions(msg)
+    date = msg.date or datetime.utcnow()
+
+    db.upsert_post(
+        message_id=msg.message_id,
+        date=date,
+        post_type=post_type,
+        views=views,
+        reactions=reactions,
+    )
+    logger.info(
+        "EDIT post #%s  views=%s  reactions=%s",
+        msg.message_id, views, reactions,
+    )
+
+
+# ── /report Command ─────────────────────────────────────────────────────────
+
+async def _report_command(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Generate and send the analytics report — only inside the admin group."""
+    chat = update.effective_chat
+    if chat is None:
+        return
+
+    logger.info(
+        "/report received in chat %s (expected %s)",
+        chat.id, ADMIN_GROUP_ID,
+    )
+
+    if chat.id != ADMIN_GROUP_ID:
+        return  # silently ignore commands from outside the admin group
+
+    report = _build_report_html()
+    await chat.send_message(
+        text=report,
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+        reply_markup=_report_keyboard(),
+    )
+    logger.info("Report sent to admin group.")
+
+
+# ── Inline button callback ──────────────────────────────────────────────────
+
+async def _report_button_callback(
+    update: Update, _ctx: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Handle the inline 'Get Report' / 'Refresh Report' button press."""
+    query = update.callback_query
+    if query is None:
+        return
+    await query.answer()  # dismiss the loading spinner on the client
+
+    chat = update.effective_chat
+    if chat is None or chat.id != ADMIN_GROUP_ID:
+        return
+
+    report = _build_report_html()
+    await chat.send_message(
+        text=report,
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+        reply_markup=_report_keyboard(),
+    )
+    logger.info("Report sent via inline button.")
+
+
+# ── Debug: log every incoming update ─────────────────────────────────────────
+
+async def _log_update(update: Update, _ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log a summary of every incoming update for debugging purposes."""
+    uid = update.update_id
+    chat = update.effective_chat
+    chat_info = f"chat={chat.id} ({chat.type})" if chat else "no chat"
+    msg = update.effective_message
+    text_preview = ""
+    if msg and msg.text:
+        text_preview = f" text={msg.text[:60]!r}"
+    logger.info("UPDATE #%s  %s%s", uid, chat_info, text_preview)
+
+
+# ── Error handler ────────────────────────────────────────────────────────────
+
+async def _error_handler(update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log unhandled exceptions so they don't disappear silently."""
+    logger.error(
+        "Exception while handling update:\n%s",
+        traceback.format_exception(ctx.error) if ctx.error else "(no error)",
+    )
+
+
+# ── Startup notification ────────────────────────────────────────────────────
+
+async def _post_init(app: Application) -> None:
+    """Send a startup notification with a report button to the admin group."""
+    keyboard = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("📊 Get Report", callback_data="report")]]
+    )
+    await app.bot.send_message(
+        chat_id=ADMIN_GROUP_ID,
+        text=(
+            "✅ <b>Analytics Bot is online!</b>\n\n"
+            "I'm now monitoring the channel for new posts.\n\n"
+            "◾ Send /report in this group to get a full analytics report.\n"
+            "◾ Or tap the button below 👇"
+        ),
+        parse_mode=ParseMode.HTML,
+        reply_markup=keyboard,
+    )
+    logger.info("Startup notification sent to admin group %s.", ADMIN_GROUP_ID)
+
+
+# ── Application bootstrap ───────────────────────────────────────────────────
+
+def main() -> None:
+    """Initialise the database and start long-polling."""
+    db.init_db()
+    logger.info("Database initialised at %s", db.DB_PATH)
+
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .post_init(_post_init)
+        .build()
+    )
+
+    # ── Handlers (group 0 — main logic) ─────────────────────────────────
+
+    # 1 — Listen for NEW channel posts (any content type).
+    app.add_handler(
+        MessageHandler(
+            filters.Chat(CHANNEL_ID) & filters.UpdateType.CHANNEL_POST,
+            _on_channel_post,
+        )
+    )
+
+    # 2 — Listen for EDITED channel posts (view/reaction counter refreshes).
+    app.add_handler(
+        MessageHandler(
+            filters.Chat(CHANNEL_ID) & filters.UpdateType.EDITED_CHANNEL_POST,
+            _on_edited_channel_post,
+        )
+    )
+
+    # 3 — /report command — restricted to the admin group.
+    app.add_handler(CommandHandler("report", _report_command))
+
+    # 4 — Inline button callback for the report button.
+    app.add_handler(
+        CallbackQueryHandler(_report_button_callback, pattern="^report$")
+    )
+
+    # ── Handlers (group 1 — debug logging, runs in parallel) ────────────
+    app.add_handler(
+        MessageHandler(filters.ALL, _log_update),
+        group=1,
+    )
+
+    # ── Error handler ───────────────────────────────────────────────────
+    app.add_error_handler(_error_handler)
+
+    logger.info("Bot is starting … (press Ctrl+C to stop)")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
