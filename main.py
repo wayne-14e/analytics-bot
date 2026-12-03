@@ -8,6 +8,7 @@ in the admin group.
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import os
@@ -380,6 +381,10 @@ def main() -> None:
     app.add_error_handler(_error_handler)
 
     logger.info("Bot is starting … (press Ctrl+C to stop)")
+    try:
+        asyncio.get_event_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
